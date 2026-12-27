@@ -4,7 +4,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS permission-manager component"
+description = "Permission policy engine — allow/deny rules from policy file with exit-code contract"
 upstream = []
 
 [contract]
