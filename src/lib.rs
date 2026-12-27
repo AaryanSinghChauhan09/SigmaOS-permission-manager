@@ -1,238 +1,377 @@
-//! permission-manager — SigmaOS permission-manager component
+//! permission-manager — file permission policy engine for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! A polkit-inspired rule engine: declarative policies map subjects
+//! (users/groups) to actions on path patterns with allow/deny effects.
+//! Evaluation is pure and side-effect free; enforcement is left to the
+//! caller (this is a *policy* engine, not a sandbox).
+//!
+//! # Policy format
+//!
+//! One rule per line, `#` comments and blank lines ignored:
+//!
+//! ```text
+//! <subject> <action> <path-pattern> <allow|deny>
+//! user:alice      write  /home/alice/docs/*        allow
+//! group:wheel     read   /etc/sigmaos/*            allow
+//! *               delete /etc/*                    deny
+//! ```
+//!
+//! - Subject: `user:<name>`, `uid:<n>`, `group:<name>|gid:<n>`, `*`
+//! - Action: `read|write|exec|delete|all`
+//! - Path pattern: `*` matches everything; `*` and `?` glob within a
+//!   pattern (`/etc/*`, `/var/tmp/?`). Bare `/path` matches exactly.
+//! - Effect: `allow` or `deny`.
+//!
+//! **Last matching rule wins.** If no rule matches, the policy's
+//! `default` (`allow` unless configured `deny`) decides.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
+use std::fmt;
+use std::path::Path;
+
+/// Actions a rule can govern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Read a file or directory.
+    Read,
+    /// Write/modify a file or directory.
+    Write,
+    /// Execute a file.
+    Exec,
+    /// Delete/unlink a file or directory.
+    Delete,
+    /// Matches every action.
+    All,
+}
+
+impl Action {
+    /// Parse an action name (`all`, `read`, `write`, `exec`, `delete`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "exec" => Some(Self::Exec),
+            "delete" => Some(Self::Delete),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Whether this rule action covers the requested action.
+    fn covers(self, other: Action) -> bool {
+        self == Action::All || self == other
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Exec => "exec",
+            Self::Delete => "delete",
+            Self::All => "all",
+        })
+    }
+}
+
+/// Who a rule applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// Every subject.
+    Any,
+    /// Numeric uid.
+    Uid(u32),
+    /// Numeric gid (matches if the subject is a member).
+    Gid(u32),
+    /// Group name (resolved to gids by the caller at check time).
+    Group(String),
+    /// User name.
+    User(String),
+}
+
+impl Subject {
+    fn parse(s: &str) -> Option<Self> {
+        if s == "*" {
+            return Some(Self::Any);
+        }
+        if let Some(rest) = s.strip_prefix("uid:") {
+            return rest.parse().ok().map(Self::Uid);
+        }
+        if let Some(rest) = s.strip_prefix("gid:") {
+            return rest.parse().ok().map(Self::Gid);
+        }
+        if let Some(rest) = s.strip_prefix("group:") {
+            return Some(Self::Group(rest.to_string()));
+        }
+        if let Some(rest) = s.strip_prefix("user:") {
+            return Some(Self::User(rest.to_string()));
+        }
+        // Bare token: treat as username.
+        Some(Self::User(s.to_string()))
+    }
+
+    /// Does this matcher match the concrete context?
+    fn matches(&self, ctx: &SubjectCtx) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Uid(u) => ctx.uids.contains(u),
+            Self::Gid(g) => ctx.gids.contains(g),
+            Self::Group(name) => ctx.groups.iter().any(|g| g == name),
+            Self::User(name) => ctx.user.as_deref() == Some(name.as_str()),
+        }
+    }
+}
+
+/// Concrete identity a check runs as.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubjectCtx {
+    /// Login name, if known.
+    pub user: Option<String>,
+    /// Effective + supplementary uids.
+    pub uids: Vec<u32>,
+    /// Effective + supplementary gids.
+    pub gids: Vec<u32>,
+    /// Supplementary group names.
+    pub groups: Vec<String>,
+}
+
+impl SubjectCtx {
+    /// Context for uid/gid numbers only (no names).
+    pub fn ids(uids: Vec<u32>, gids: Vec<u32>) -> Self {
+        Self {
+            user: None,
+            uids,
+            gids,
+            groups: Vec::new(),
+        }
+    }
+}
+
+/// Allow or deny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Permit the operation.
+    Allow,
+    /// Refuse the operation.
+    Deny,
+}
+
+impl Effect {
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "allow" => Some(Self::Allow),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        })
+    }
+}
+
+/// One policy rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// Subject matcher.
+    pub subject: Subject,
+    /// Action governed.
+    pub action: Action,
+    /// Path glob pattern.
+    pub path: String,
+    /// Effect when matched.
+    pub effect: Effect,
+    /// 1-based source line number.
+    pub line: usize,
+}
+
+/// A parsed policy.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    /// Rules in file order; later rules override earlier ones.
+    pub rules: Vec<Rule>,
+    /// Effect when nothing matches.
+    pub default: Effect,
+}
+
+/// Policy parse errors.
 #[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+pub enum PolicyError {
+    /// A line could not be parsed.
+    #[error("line {line}: {reason}")]
+    Parse {
+        /// 1-based line number.
+        line: usize,
+        /// What went wrong.
+        reason: String,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+fn tokenize(line: &str) -> Vec<&str> {
+    line.split_whitespace().collect()
+}
 
-/// The lifecycle contract every SigmaOS component fulfils.
+/// Parse a policy from text.
 ///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+/// A `default allow|deny` directive may appear once anywhere and sets
+/// the fallthrough effect (default: `allow` for backward-friendly
+/// evaluation; pass `default_policy()` for a restrictive default).
+pub fn parse_policy(text: &str) -> Result<Policy, PolicyError> {
+    let mut rules = Vec::new();
+    let mut default = Effect::Allow;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+        let toks = tokenize(line);
+        if toks.len() == 2 && toks[0] == "default" {
+            default = Effect::parse(toks[1]).ok_or_else(|| PolicyError::Parse {
+                line: line_no,
+                reason: format!("bad default effect '{}'", toks[1]),
+            })?;
+            continue;
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
+        if toks.len() != 4 {
+            return Err(PolicyError::Parse {
+                line: line_no,
+                reason: format!("expected 4 fields, got {}", toks.len()),
+            });
+        }
+        let subject = Subject::parse(toks[0]).ok_or_else(|| PolicyError::Parse {
+            line: line_no,
+            reason: format!("bad subject '{}'", toks[0]),
+        })?;
+        let action = Action::parse(toks[1]).ok_or_else(|| PolicyError::Parse {
+            line: line_no,
+            reason: format!("bad action '{}'", toks[1]),
+        })?;
+        let effect = Effect::parse(toks[3]).ok_or_else(|| PolicyError::Parse {
+            line: line_no,
+            reason: format!("bad effect '{}'", toks[3]),
+        })?;
+        rules.push(Rule {
+            subject,
+            action,
+            path: toks[2].to_string(),
+            effect,
+            line: line_no,
+        });
     }
+    Ok(Policy { rules, default })
+}
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
+/// A restrictive default policy: deny everything unless allowed.
+pub fn default_deny_policy() -> Policy {
+    Policy {
+        rules: Vec::new(),
+        default: Effect::Deny,
     }
+}
 
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
+/// The outcome of evaluating a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Permitted — carries the deciding rule line (0 = policy default).
+    Allow {
+        /// Rule line that decided, or 0 for the default.
+        rule_line: usize,
+    },
+    /// Refused — carries the deciding rule line (0 = policy default).
+    Deny {
+        /// Rule line that decided, or 0 for the default.
+        rule_line: usize,
+    },
+}
+
+impl Decision {
+    /// Whether the decision permits the operation.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow { .. })
     }
+}
 
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
+/// Glob match supporting `*` (any run) and `?` (single char).
+/// `*` does not cross `/` unless the pattern segment contains it —
+/// for simplicity `*` matches any chars including `/` (documented).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    fn inner(p: &[u8], t: &[u8]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        match p[0] {
+            b'*' => {
+                // Collapse consecutive stars.
+                let mut i = 0;
+                while i < p.len() && p[i] == b'*' {
+                    i += 1;
                 }
+                (0..=t.len()).any(|k| inner(&p[i..], &t[k..]))
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            b'?' => !t.is_empty() && inner(&p[1..], &t[1..]),
+            c => !t.is_empty() && t[0] == c && inner(&p[1..], &t[1..]),
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
+    inner(pattern.as_bytes(), text.as_bytes())
+}
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
+/// Evaluate `action` on `path` for `ctx` under `policy`.
+/// Last matching rule wins; unmatched falls through to `policy.default`.
+pub fn evaluate(policy: &Policy, ctx: &SubjectCtx, action: Action, path: &str) -> Decision {
+    let mut decided: Option<Effect> = None;
+    let mut line = 0;
+    for rule in &policy.rules {
+        if !rule.action.covers(action) {
+            continue;
         }
-        Ok(())
+        if !rule.subject.matches(ctx) {
+            continue;
+        }
+        if !glob_match(&rule.path, path) {
+            continue;
+        }
+        decided = Some(rule.effect);
+        line = rule.line;
     }
+    match decided.unwrap_or(policy.default) {
+        Effect::Allow => Decision::Allow { rule_line: line },
+        Effect::Deny => Decision::Deny { rule_line: line },
+    }
+}
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+/// Explain which rules matched during evaluation (for `explain` cmd).
+pub fn matching_rules<'a>(
+    policy: &'a Policy,
+    ctx: &SubjectCtx,
+    action: Action,
+    path: &str,
+) -> Vec<&'a Rule> {
+    policy
+        .rules
+        .iter()
+        .filter(|r| r.action.covers(action) && r.subject.matches(ctx) && glob_match(&r.path, path))
+        .collect()
+}
+
+/// Load policy from `path`, or return the built-in restrictive default
+/// when the file does not exist.
+pub fn load_policy(path: &Path) -> Result<Policy, PolicyError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_policy(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_deny_policy()),
+        Err(e) => Err(PolicyError::Parse {
+            line: 0,
+            reason: format!("cannot read {}: {e}", path.display()),
+        }),
     }
 }
 
@@ -240,206 +379,99 @@ impl ComponentRegistry {
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
+    fn ctx() -> SubjectCtx {
+        SubjectCtx {
+            user: Some("alice".into()),
+            uids: vec![1000],
+            gids: vec![1000, 27],
+            groups: vec!["wheel".into()],
         }
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
+    fn parse_basic_rules() {
+        let p = parse_policy(
+            "# comment\nuser:alice write /home/alice/* allow\ngroup:wheel read /etc/* allow\n",
+        )
+        .unwrap();
+        assert_eq!(p.rules.len(), 2);
+        assert_eq!(p.rules[0].line, 2);
+        assert_eq!(p.default, Effect::Allow);
+    }
 
-        // Act
-        reg.init_all().unwrap();
+    #[test]
+    fn last_match_wins() {
+        let p = parse_policy("user:alice write /etc/* allow\nuser:alice write /etc/passwd deny\n")
+            .unwrap();
+        let d = evaluate(&p, &ctx(), Action::Write, "/etc/passwd");
+        assert_eq!(d, Decision::Deny { rule_line: 2 });
+        let d2 = evaluate(&p, &ctx(), Action::Write, "/etc/hosts");
+        assert_eq!(d2, Decision::Allow { rule_line: 1 });
+    }
 
-        // Assert
+    #[test]
+    fn subject_matching() {
+        // deny-first ordering exercises last-match-wins in reverse.
+        let p =
+            parse_policy("* read /x deny\ngid:27 read /x allow\nuser:bob read /x allow\n").unwrap();
+        assert!(evaluate(&p, &ctx(), Action::Read, "/x").is_allowed());
+        let bob = SubjectCtx {
+            user: Some("bob".into()),
+            uids: vec![2000],
+            gids: vec![2000],
+            groups: vec![],
+        };
+        assert!(evaluate(&p, &bob, Action::Read, "/x").is_allowed());
+        let carol = SubjectCtx {
+            user: Some("carol".into()),
+            uids: vec![3000],
+            gids: vec![3000],
+            groups: vec![],
+        };
+        assert!(!evaluate(&p, &carol, Action::Read, "/x").is_allowed());
+    }
+
+    #[test]
+    fn default_deny_when_no_match() {
+        let p = parse_policy("default deny\nuser:alice read /a allow\n").unwrap();
+        assert_eq!(p.default, Effect::Deny);
+        assert!(evaluate(&p, &ctx(), Action::Read, "/a").is_allowed());
         assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
+            evaluate(&p, &ctx(), Action::Write, "/a"),
+            Decision::Deny { rule_line: 0 }
         );
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
+    fn glob_semantics() {
+        assert!(glob_match("/etc/*", "/etc/passwd"));
+        assert!(glob_match("/etc/*", "/etc/a/b/c")); // * crosses /
+        assert!(glob_match("/a?c", "/abc"));
+        assert!(!glob_match("/a?c", "/ac"));
+        assert!(glob_match("*", "/anything/at/all"));
+        assert!(!glob_match("/etc/passwd", "/etc/passwd2"));
+    }
 
-        // Act
-        reg.shutdown_all().unwrap();
+    #[test]
+    fn parse_errors() {
+        assert!(parse_policy("user:alice write /x").is_err()); // 3 fields
+        assert!(parse_policy("user:alice bogus /x allow").is_err()); // bad action
+        assert!(parse_policy("user:alice write /x maybe").is_err()); // bad effect
+    }
 
-        // Assert — b depends on a, so b shuts down first
+    #[test]
+    fn action_coverage() {
+        let p = parse_policy("user:alice all /srv/* deny\n").unwrap();
         assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
+            evaluate(&p, &ctx(), Action::Exec, "/srv/x"),
+            Decision::Deny { rule_line: 1 }
         );
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn load_missing_is_deny_all() {
+        let p = load_policy(Path::new("/nonexistent/policy")).unwrap();
+        assert_eq!(p.default, Effect::Deny);
+        assert!(p.rules.is_empty());
     }
 }
