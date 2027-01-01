@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: Permission policy engine — allow/deny rules from policy file with exit-code contract
- Permission policy engine — allow/deny rules from policy file with exit-code contract
+ SigmaOS component: Permission policy engine — allow/deny rules from policy file with exit-code contract
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
