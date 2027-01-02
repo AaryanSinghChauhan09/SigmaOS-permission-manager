@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-permission-manager — CLI for the file permission policy engine.
 
 use std::path::PathBuf;
