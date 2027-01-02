@@ -1,6 +1,7 @@
 ## SigmaOS-permission-manager
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-permission-manager — Development Plan
 - [permission-manager_Wiki](permission-manager_Wiki.md) — SigmaOS-permission-manager Component Wiki
 
 ## Fleet
